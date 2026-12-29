@@ -21,7 +21,8 @@ if [ -n "$ZPLUG_HOME" ] && [ -f "$ZPLUG_HOME/init.zsh" ]; then
   zplug sindresorhus/pure, use:pure.zsh, from:github, as:theme
 fi
 
-chpwd() { ls -lr }
+# cd したら一覧を出す。エージェントが cd するたびに出力へ混ざるので、人が打つシェルだけにする
+chpwd() { if [[ -o interactive && -z $CLAUDECODE ]]; then ls -lr; fi }
 
 # vim / vi は Neovim を使う
 if command -v nvim > /dev/null 2>&1; then
