@@ -70,13 +70,18 @@ def sanitize(text):
 
 def parse_title(raw, codex):
     """端末のタイトルから会話のタイトルを取り出す。まだ付いていなければ空文字。"""
+    raw = raw.strip()
+    if codex:
+        # 承認待ちの間は "[ ! ] Action Required | 題 | dc" と "[ . ] …" が交互に出る
+        raw = re.sub(r"^\[ . \] Action Required(?: \| |$)", "", raw)
     # 先頭の状態の印 (✳ や点字のスピナー) を落とす
-    text = re.sub(r"^[^\w\s]+\s+", "", raw.strip())
+    text = re.sub(r"^[^\w\s]+\s+", "", raw)
     if codex:
         # 末尾はフォルダ名。区切りが無いのは、まだタイトルが付いていないとき
         title, separator, _ = text.rpartition(" | ")
         return title.strip() if separator else ""
-    return "" if text == "Claude Code" else text
+    # Claude Code は必ず印を付ける。印が無いのは、終了後にシェルが付けたフォルダ名など
+    return "" if text in (raw, "Claude Code") else text
 
 
 def apply_title(pane, cwd, codex):
@@ -89,10 +94,12 @@ def apply_title(pane, cwd, codex):
         directory = sanitize(os.path.basename(cwd.rstrip("/")))
         if directory:
             title = f"{directory}/{title}"
-    # 同じタイトルを付け直さない。手で変えたウィンドウ名を、応答のたびに戻さないため
-    if tmux("show-options", "-wqv", "-t", pane, "@claude_title") != title:
-        tmux("set-option", "-w", "-t", pane, "@claude_title", title)
-        tmux("rename-window", "-t", pane, title)
+    # 同じタイトルを付け直さない。手で変えたウィンドウ名を、応答のたびに戻さないため。
+    # 1 つのウィンドウに 2 つのエージェントがいても入れ替わらないよう、ペインごとに覚える
+    if tmux("show-options", "-pqv", "-t", pane, "@claude_title") != title:
+        tmux("set-option", "-p", "-t", pane, "@claude_title", title)
+        # rename-window は引数を tmux の書式として展開するので、# を重ねて文字のまま渡す
+        tmux("rename-window", "-t", pane, title.replace("#", "##"))
     return True
 
 
@@ -101,6 +108,9 @@ def worker(pane, cwd, codex):
     deadline = time.monotonic() + WAIT_SECONDS
     while time.monotonic() < deadline:
         time.sleep(WAIT_INTERVAL)
+        # 会話が終わると SessionEnd が状態を消す。待つ相手がいないので抜ける
+        if not tmux("show-options", "-wqv", "-t", pane, "@claude_state"):
+            break
         if apply_title(pane, cwd, codex):
             break
     return 0
@@ -125,18 +135,24 @@ def main():
     pane = os.environ.get("TMUX_PANE")
     if not pane:  # tmux の外
         return 0
+    if os.environ.get("CLAUDE_TMUX_TITLE_SKIP"):  # この場限りの質問用 (tmux-claude-scratch)
+        return 0
 
     try:
         payload = json.load(sys.stdin)
     except (ValueError, OSError):
         return 0
 
-    # 会話の中から起動されたもの (claude -p や、Claude Code が呼ぶ Codex のレビュー) は、
+    # 会話の中から起動されたもの (claude -p や、エージェントが呼ぶ codex exec) は、
     # 同じペインの親の状態を上書きしてしまうので何もしない
-    codex = "/.codex/" in (payload.get("transcript_path") or "")
+    transcript = payload.get("transcript_path")
+    if not transcript:  # 記録を残さない Codex (--ephemeral)。Claude Code が呼ぶ Codex のレビューもこれ
+        return 0
+    codex = "/.codex/" in transcript
     if os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
         return 0
-    if codex and os.environ.get("CLAUDECODE"):
+    # Codex は、ツールとして起動した子プロセスにだけ CODEX_THREAD_ID を渡す
+    if codex and (os.environ.get("CLAUDECODE") or os.environ.get("CODEX_THREAD_ID")):
         return 0
 
     event = payload.get("hook_event_name") or "UserPromptSubmit"
